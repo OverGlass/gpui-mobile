@@ -62,13 +62,17 @@ futures      = "0.3"
 raw-window-handle = "0.6"
 
 # ── GPUI core crate (provides Platform trait, event types, geometry, etc.) ───
-gpui = { git = "https://github.com/zed-industries/zed", rev = "56104fb17e6c5849900a4c282f42d1bfea294121", package = "gpui", default-features = false }
+gpui = { git = "https://github.com/OverGlass/zed", tag = "jf-gpui-v0.2.2-1", package = "gpui", default-features = false }
 
 # ── iOS ──────────────────────────────────────────────────────────────────────
 
 [target.'cfg(target_os = "ios")'.dependencies]
-# Objective-C runtime
+# Objective-C runtime — objc 0.2 for existing code, objc2 0.6 for new UITextInput code
 objc = "0.2"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSString", "NSObject", "NSRange"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["objc2", "CFCGTypes"] }
+objc2-ui-kit = { version = "0.3", default-features = false, features = ["UIResponder", "UIView", "UITextInput", "UITextInputTraits"] }
 
 # Apple frameworks
 core-foundation     = "0.10"
@@ -79,8 +83,8 @@ uuid                = { version = "1", features = ["v4", "v5"] }
 block               = "0.1"
 
 # wgpu renderer (Metal backend on iOS/Android)
-gpui_wgpu = { git = "https://github.com/zed-industries/zed", rev = "56104fb17e6c5849900a4c282f42d1bfea294121", package = "gpui_wgpu", features = ["font-kit"] }
-wgpu = { git = "https://github.com/zed-industries/wgpu.git", branch = "v29" }
+gpui_wgpu = { git = "https://github.com/OverGlass/zed", tag = "jf-gpui-v0.2.2-1", package = "gpui_wgpu", features = ["font-kit"] }
+wgpu = { git = "https://github.com/OverGlass/wgpu.git", tag = "jf-v29-1" }
 
 # Text / font stack
 pathfinder_geometry = "0.5"
@@ -105,7 +109,7 @@ android-activity = { version = "0.6", features = ["native-activity"] }
 android_logger = "0.15"
 
 # wgpu renderer (Vulkan backend on Android)
-gpui_wgpu = { git = "https://github.com/zed-industries/zed", rev = "56104fb17e6c5849900a4c282f42d1bfea294121", package = "gpui_wgpu", features = ["font-kit"] }
+gpui_wgpu = { git = "https://github.com/OverGlass/zed", tag = "jf-gpui-v0.2.2-1", package = "gpui_wgpu", features = ["font-kit"] }
 
 # rustc-hash is required by the PlatformKeyboardMapper trait signature
 rustc-hash = "2"
@@ -114,13 +118,6 @@ uuid       = { version = "1", features = ["v5"] }
 # ── dev ──────────────────────────────────────────────────────────────────────
 
 [dev-dependencies]
-
-# ── patch: match Zed's pinned forks ──────────────────────────────────────────
-# These patches ensure that transitive deps from gpui/gpui_wgpu resolve
-# the same forked versions that the Zed workspace uses.
-
-[patch.crates-io]
-async-task = { git = "https://github.com/smol-rs/async-task.git", rev = "b4486cd71e4e94fbda54ce6302444de14f4d190e" }
 
 # ── profiles ─────────────────────────────────────────────────────────────────
 

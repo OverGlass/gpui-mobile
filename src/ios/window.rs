@@ -25,7 +25,7 @@ use objc::{
     class,
     declare::ClassDecl,
     msg_send,
-    runtime::{Class, Object, Sel, BOOL, YES},
+    runtime::{Class, Object, Sel, YES},
     sel, sel_impl,
 };
 use parking_lot::Mutex;
@@ -79,6 +79,8 @@ impl HasDisplayHandle for RawIosWindow {
 static METAL_VIEW_CLASS_REGISTERED: std::sync::Once = std::sync::Once::new();
 static VC_CLASS_REGISTERED: std::sync::Once = std::sync::Once::new();
 static TEXT_INPUT_VIEW_CLASS_REGISTERED: std::sync::Once = std::sync::Once::new();
+static TEXT_POSITION_CLASS_REGISTERED: std::sync::Once = std::sync::Once::new();
+static TEXT_RANGE_CLASS_REGISTERED: std::sync::Once = std::sync::Once::new();
 
 /// Global storage for the current status bar style.
 /// 0 = default (dark content), 1 = light content.
@@ -256,148 +258,523 @@ fn register_metal_view_class() -> &'static Class {
     class!(GPUIMetalView)
 }
 
-/// Register a custom UIView subclass that implements UIKeyInput protocol.
-///
-/// iOS requires the first-responder view to conform to `UIKeyInput` in order
-/// for the software keyboard to actually route typed characters back to the
-/// app.  Without this, `becomeFirstResponder` silently fails and no keyboard
-/// appears.
-///
-/// The three required methods:
-/// - `hasText` → always returns YES (simplifies things; no harm)
-/// - `insertText:` → forwards the text to `IosWindow::handle_text_input`
-/// - `deleteBackward` → dispatches a backspace via `crate::dispatch_text_input`
-fn register_text_input_view_class() -> &'static Class {
-    TEXT_INPUT_VIEW_CLASS_REGISTERED.call_once(|| {
-        let superclass = class!(UIView);
-        let mut decl = ClassDecl::new("GPUITextInputView", superclass).unwrap();
+// ──────────────────────────────────────────────────────────────────────────────
+// GPUITextPosition / GPUITextRange — UITextPosition/UITextRange subclasses
+// that carry an integer index for bridging with PlatformInputHandler.
+// ──────────────────────────────────────────────────────────────────────────────
 
-        // Declare protocol conformance so iOS knows this view can receive
-        // keyboard text input.
-        if let Some(protocol) = objc::runtime::Protocol::get("UIKeyInput") {
-            decl.add_protocol(protocol);
-        }
+const TEXT_POS_INDEX_IVAR: &str = "_index";
+const TEXT_RANGE_START_IVAR: &str = "_start";
+const TEXT_RANGE_END_IVAR: &str = "_end";
 
-        // Store the IosWindow pointer so callbacks can reach the Rust window.
-        decl.add_ivar::<*mut std::ffi::c_void>(GPUI_WINDOW_IVAR);
+fn register_text_position_class() -> &'static Class {
+    use objc2::runtime::{AnyClass, ClassBuilder as ObjcClassBuilder};
 
-        // UITextInputTraits property storage — UIView doesn't provide these,
-        // but iOS reads them from the first responder to configure the keyboard.
-        decl.add_ivar::<isize>("_keyboardType"); // UIKeyboardType
-        decl.add_ivar::<isize>("_autocorrectionType"); // UITextAutocorrectionType
-        decl.add_ivar::<isize>("_autocapitalizationType"); // UITextAutocapitalizationType
+    TEXT_POSITION_CLASS_REGISTERED.call_once(|| {
+        let superclass = AnyClass::get(c"UITextPosition").unwrap();
+        let mut builder = ObjcClassBuilder::new(c"GPUITextPosition", superclass).unwrap();
+        builder.add_ivar::<isize>(c"_index");
+        let _ = builder.register();
+    });
+    class!(GPUITextPosition)
+}
 
-        // --- UIKeyInput protocol methods ---
+// GPUITextRange method implementations (at module scope for HRTB lifetime compat)
+mod text_range_methods {
+    use super::*;
+    use objc2::runtime::{AnyObject, Bool as ObjcBool, Sel as Sel2};
 
-        // BOOL hasText
-        extern "C" fn has_text(_this: &Object, _sel: Sel) -> BOOL {
-            YES
+    pub extern "C" fn range_is_empty(this: &AnyObject, _sel: Sel2) -> ObjcBool {
+        unsafe {
+            let s: &isize = ivar_ref(this, TEXT_RANGE_START_IVAR);
+            let e: &isize = ivar_ref(this, TEXT_RANGE_END_IVAR);
+            ObjcBool::new(s == e)
         }
+    }
 
-        // void insertText:(NSString *)text
-        extern "C" fn insert_text(this: &Object, _sel: Sel, text: *mut Object) {
-            unsafe {
-                let window_ptr: *mut std::ffi::c_void = *this.get_ivar(GPUI_WINDOW_IVAR);
-                if window_ptr.is_null() || text.is_null() {
-                    return;
-                }
-                let window = &*(window_ptr as *const IosWindow);
-                window.handle_text_input(text);
-            }
+    pub extern "C" fn range_start(this: &AnyObject, _sel: Sel2) -> *mut AnyObject {
+        unsafe {
+            let s: &isize = ivar_ref(this, TEXT_RANGE_START_IVAR);
+            make_text_position(*s) as *mut AnyObject
         }
+    }
 
-        // void deleteBackward
-        extern "C" fn delete_backward(this: &Object, _sel: Sel) {
-            unsafe {
-                let window_ptr: *mut std::ffi::c_void = *this.get_ivar(GPUI_WINDOW_IVAR);
-                if window_ptr.is_null() {
-                    return;
-                }
-                let window = &*(window_ptr as *const IosWindow);
-                window.handle_delete_backward();
-            }
+    pub extern "C" fn range_end(this: &AnyObject, _sel: Sel2) -> *mut AnyObject {
+        unsafe {
+            let e: &isize = ivar_ref(this, TEXT_RANGE_END_IVAR);
+            make_text_position(*e) as *mut AnyObject
         }
+    }
+}
 
-        // canBecomeFirstResponder must return YES
-        extern "C" fn can_become_first_responder(_this: &Object, _sel: Sel) -> BOOL {
-            YES
-        }
+fn register_text_range_class() -> &'static Class {
+    use objc2::runtime::{AnyClass, ClassBuilder as ObjcClassBuilder};
 
-        // --- UITextInputTraits property accessors ---
-        extern "C" fn get_keyboard_type(this: &Object, _sel: Sel) -> isize {
-            unsafe { *this.get_ivar::<isize>("_keyboardType") }
-        }
-        extern "C" fn set_keyboard_type(this: &mut Object, _sel: Sel, val: isize) {
-            unsafe {
-                this.set_ivar::<isize>("_keyboardType", val);
-            }
-        }
-        extern "C" fn get_autocorrection_type(this: &Object, _sel: Sel) -> isize {
-            unsafe { *this.get_ivar::<isize>("_autocorrectionType") }
-        }
-        extern "C" fn set_autocorrection_type(this: &mut Object, _sel: Sel, val: isize) {
-            unsafe {
-                this.set_ivar::<isize>("_autocorrectionType", val);
-            }
-        }
-        extern "C" fn get_autocapitalization_type(this: &Object, _sel: Sel) -> isize {
-            unsafe { *this.get_ivar::<isize>("_autocapitalizationType") }
-        }
-        extern "C" fn set_autocapitalization_type(this: &mut Object, _sel: Sel, val: isize) {
-            unsafe {
-                this.set_ivar::<isize>("_autocapitalizationType", val);
-            }
-        }
+    TEXT_RANGE_CLASS_REGISTERED.call_once(|| {
+        let superclass = AnyClass::get(c"UITextRange").unwrap();
+        let mut builder = ObjcClassBuilder::new(c"GPUITextRange", superclass).unwrap();
+        builder.add_ivar::<isize>(c"_start");
+        builder.add_ivar::<isize>(c"_end");
 
         unsafe {
-            decl.add_method(
-                sel!(hasText),
-                has_text as extern "C" fn(&Object, Sel) -> BOOL,
+            builder.add_method(
+                objc2::sel!(isEmpty),
+                text_range_methods::range_is_empty as extern "C" fn(_, _) -> _,
             );
-            decl.add_method(
-                sel!(insertText:),
-                insert_text as extern "C" fn(&Object, Sel, *mut Object),
+            builder.add_method(
+                objc2::sel!(start),
+                text_range_methods::range_start as extern "C" fn(_, _) -> _,
             );
-            decl.add_method(
-                sel!(deleteBackward),
-                delete_backward as extern "C" fn(&Object, Sel),
-            );
-            decl.add_method(
-                sel!(canBecomeFirstResponder),
-                can_become_first_responder as extern "C" fn(&Object, Sel) -> BOOL,
-            );
-
-            // UITextInputTraits property methods
-            decl.add_method(
-                sel!(keyboardType),
-                get_keyboard_type as extern "C" fn(&Object, Sel) -> isize,
-            );
-            decl.add_method(
-                sel!(setKeyboardType:),
-                set_keyboard_type as extern "C" fn(&mut Object, Sel, isize),
-            );
-            decl.add_method(
-                sel!(autocorrectionType),
-                get_autocorrection_type as extern "C" fn(&Object, Sel) -> isize,
-            );
-            decl.add_method(
-                sel!(setAutocorrectionType:),
-                set_autocorrection_type as extern "C" fn(&mut Object, Sel, isize),
-            );
-            decl.add_method(
-                sel!(autocapitalizationType),
-                get_autocapitalization_type as extern "C" fn(&Object, Sel) -> isize,
-            );
-            decl.add_method(
-                sel!(setAutocapitalizationType:),
-                set_autocapitalization_type as extern "C" fn(&mut Object, Sel, isize),
+            builder.add_method(
+                objc2::sel!(end),
+                text_range_methods::range_end as extern "C" fn(_, _) -> _,
             );
         }
 
-        decl.register();
+        let _ = builder.register();
+    });
+    class!(GPUITextRange)
+}
+
+/// Create a GPUITextPosition with the given UTF-16 index.
+unsafe fn make_text_position(index: isize) -> *mut Object {
+    let cls = register_text_position_class();
+    let obj: *mut Object = msg_send![cls, alloc];
+    let obj: *mut Object = msg_send![obj, init];
+    (&mut *obj).set_ivar::<isize>(TEXT_POS_INDEX_IVAR, index);
+    obj
+}
+
+/// Create a GPUITextRange with the given UTF-16 start/end indices.
+unsafe fn make_text_range(start: isize, end: isize) -> *mut Object {
+    let cls = register_text_range_class();
+    let obj: *mut Object = msg_send![cls, alloc];
+    let obj: *mut Object = msg_send![obj, init];
+    (&mut *obj).set_ivar::<isize>(TEXT_RANGE_START_IVAR, start);
+    (&mut *obj).set_ivar::<isize>(TEXT_RANGE_END_IVAR, end);
+    obj
+}
+
+/// Extract the UTF-16 index from a GPUITextPosition (or UITextPosition).
+unsafe fn position_index(pos: *mut Object) -> isize {
+    if pos.is_null() {
+        return 0;
+    }
+    *(&*pos).get_ivar::<isize>(TEXT_POS_INDEX_IVAR)
+}
+
+/// Extract start..end from a GPUITextRange as a Rust Range<usize>.
+unsafe fn range_to_rust(range: *mut Object) -> std::ops::Range<usize> {
+    if range.is_null() {
+        return 0..0;
+    }
+    let s: isize = *(&*range).get_ivar::<isize>(TEXT_RANGE_START_IVAR);
+    let e: isize = *(&*range).get_ivar::<isize>(TEXT_RANGE_END_IVAR);
+    (s.max(0) as usize)..(e.max(0) as usize)
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// with_input_handler — safe borrow helper (mirrors macOS pattern)
+// ──────────────────────────────────────────────────────────────────────────────
+
+/// Temporarily take the input handler out of its RefCell, call the closure,
+/// and restore it.  If no handler is installed (or a nested call occurs),
+/// returns `None`.
+fn with_input_handler<F, R>(window: &IosWindow, f: F) -> Option<R>
+where
+    F: FnOnce(&mut PlatformInputHandler) -> R,
+{
+    let mut handler = window.input_handler.borrow_mut().take()?;
+    let result = f(&mut handler);
+    *window.input_handler.borrow_mut() = Some(handler);
+    Some(result)
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// GPUITextInputView — UIKeyInput + UITextInput
+// ──────────────────────────────────────────────────────────────────────────────
+
+// ── GPUITextInputView method implementations ─────────────────────────────────
+// Defined at module scope (not inside a closure) so that `extern "C" fn`
+// signatures get universal lifetimes (`for<'a>`) required by objc2's
+// MethodImplementation trait.
+mod text_input_methods {
+    use super::*;
+    use objc2::runtime::{AnyClass, AnyObject, Bool as ObjcBool, Sel as Sel2};
+    use objc2_core_foundation::{CGPoint as CG2Point, CGRect as CG2Rect, CGSize as CG2Size};
+
+    // UIKeyInput
+    pub extern "C" fn has_text(_: &AnyObject, _: Sel2) -> ObjcBool { ObjcBool::YES }
+    pub extern "C" fn insert_text(this: &AnyObject, _: Sel2, text: *mut AnyObject) {
+        unsafe {
+            let Some(win) = ios_window_from_obj2(this) else { return };
+            if text.is_null() { return; }
+            win.handle_text_input(text as *mut Object);
+        }
+    }
+    pub extern "C" fn delete_backward(this: &AnyObject, _: Sel2) {
+        unsafe {
+            let Some(win) = ios_window_from_obj2(this) else { return };
+            win.handle_delete_backward();
+        }
+    }
+    pub extern "C" fn can_become_first_responder(_: &AnyObject, _: Sel2) -> ObjcBool { ObjcBool::YES }
+
+    // UITextInputTraits
+    pub extern "C" fn get_keyboard_type(this: &AnyObject, _: Sel2) -> isize {
+        unsafe { *ivar_ref::<isize>(this, "_keyboardType") }
+    }
+    pub extern "C" fn set_keyboard_type(this: &AnyObject, _: Sel2, v: isize) {
+        unsafe { ivar_set(this, "_keyboardType", v); }
+    }
+    pub extern "C" fn get_autocorrection_type(this: &AnyObject, _: Sel2) -> isize {
+        unsafe { *ivar_ref::<isize>(this, "_autocorrectionType") }
+    }
+    pub extern "C" fn set_autocorrection_type(this: &AnyObject, _: Sel2, v: isize) {
+        unsafe { ivar_set(this, "_autocorrectionType", v); }
+    }
+    pub extern "C" fn get_autocapitalization_type(this: &AnyObject, _: Sel2) -> isize {
+        unsafe { *ivar_ref::<isize>(this, "_autocapitalizationType") }
+    }
+    pub extern "C" fn set_autocapitalization_type(this: &AnyObject, _: Sel2, v: isize) {
+        unsafe { ivar_set(this, "_autocapitalizationType", v); }
+    }
+
+    // UITextInput — text queries & manipulation
+    pub extern "C" fn get_selected_text_range(this: &AnyObject, _: Sel2) -> *mut AnyObject {
+        unsafe {
+            let Some(win) = ios_window_from_obj2(this) else { return ptr::null_mut() };
+            let Some(sel) = with_input_handler(win, |h| h.selected_text_range(false)) else {
+                return ptr::null_mut();
+            };
+            let Some(sel) = sel else { return ptr::null_mut() };
+            make_text_range(sel.range.start as isize, sel.range.end as isize) as *mut AnyObject
+        }
+    }
+    pub extern "C" fn set_selected_text_range(this: &AnyObject, _: Sel2, range: *mut AnyObject) {
+        unsafe {
+            let Some(win) = ios_window_from_obj2(this) else { return };
+            let r = range_to_rust(range as *mut Object);
+            with_input_handler(win, |h| {
+                h.replace_and_mark_text_in_range(Some(r.clone()), "", None);
+                h.unmark_text();
+            });
+        }
+    }
+    pub extern "C" fn get_marked_text_range(this: &AnyObject, _: Sel2) -> *mut AnyObject {
+        unsafe {
+            let Some(win) = ios_window_from_obj2(this) else { return ptr::null_mut() };
+            match with_input_handler(win, |h| h.marked_text_range()).flatten() {
+                Some(r) => make_text_range(r.start as isize, r.end as isize) as *mut AnyObject,
+                None => ptr::null_mut(),
+            }
+        }
+    }
+    pub extern "C" fn get_marked_text_style(_: &AnyObject, _: Sel2) -> *mut AnyObject { ptr::null_mut() }
+    pub extern "C" fn set_marked_text_style(_: &AnyObject, _: Sel2, _s: *mut AnyObject) {}
+    pub extern "C" fn set_marked_text(this: &AnyObject, _: Sel2, text: *mut AnyObject, sel_range: objc2_foundation::NSRange) {
+        unsafe {
+            let Some(win) = ios_window_from_obj2(this) else { return };
+            let text_str = nsstring_to_rust(text as *mut Object);
+            let sel = sel_range.location..(sel_range.location + sel_range.length);
+            with_input_handler(win, |h| {
+                h.replace_and_mark_text_in_range(None, &text_str, Some(sel));
+            });
+        }
+    }
+    pub extern "C" fn unmark_text_method(this: &AnyObject, _: Sel2) {
+        unsafe {
+            let Some(win) = ios_window_from_obj2(this) else { return };
+            with_input_handler(win, |h| h.unmark_text());
+        }
+    }
+    pub extern "C" fn text_in_range(this: &AnyObject, _: Sel2, range: *mut AnyObject) -> *mut AnyObject {
+        unsafe {
+            let Some(win) = ios_window_from_obj2(this) else { return ptr::null_mut() };
+            let r = range_to_rust(range as *mut Object);
+            match with_input_handler(win, |h| h.text_for_range(r, &mut None)).flatten() {
+                Some(s) => rust_to_nsstring(&s) as *mut AnyObject,
+                None => ptr::null_mut(),
+            }
+        }
+    }
+    pub extern "C" fn replace_range(this: &AnyObject, _: Sel2, range: *mut AnyObject, text: *mut AnyObject) {
+        unsafe {
+            let Some(win) = ios_window_from_obj2(this) else { return };
+            let r = range_to_rust(range as *mut Object);
+            let text_str = nsstring_to_rust(text as *mut Object);
+            with_input_handler(win, |h| h.replace_text_in_range(Some(r), &text_str));
+        }
+    }
+
+    // UITextInput — position / range arithmetic
+    pub extern "C" fn beginning_of_document(_: &AnyObject, _: Sel2) -> *mut AnyObject {
+        unsafe { make_text_position(0) as *mut AnyObject }
+    }
+    pub extern "C" fn end_of_document(this: &AnyObject, _: Sel2) -> *mut AnyObject {
+        unsafe {
+            let Some(win) = ios_window_from_obj2(this) else {
+                return make_text_position(0) as *mut AnyObject;
+            };
+            let len = with_input_handler(win, |h| {
+                h.text_for_range(0..usize::MAX, &mut None)
+                    .map(|s| s.encode_utf16().count())
+                    .unwrap_or(0)
+            }).unwrap_or(0);
+            make_text_position(len as isize) as *mut AnyObject
+        }
+    }
+    pub extern "C" fn text_range_from_positions(_: &AnyObject, _: Sel2, from: *mut AnyObject, to: *mut AnyObject) -> *mut AnyObject {
+        unsafe {
+            let s = position_index(from as *mut Object);
+            let e = position_index(to as *mut Object);
+            make_text_range(s, e) as *mut AnyObject
+        }
+    }
+    pub extern "C" fn position_from_offset(_: &AnyObject, _: Sel2, pos: *mut AnyObject, offset: isize) -> *mut AnyObject {
+        unsafe {
+            let idx = position_index(pos as *mut Object);
+            make_text_position((idx + offset).max(0)) as *mut AnyObject
+        }
+    }
+    pub extern "C" fn position_from_direction(_: &AnyObject, _: Sel2, pos: *mut AnyObject, dir: isize, offset: isize) -> *mut AnyObject {
+        unsafe {
+            let idx = position_index(pos as *mut Object);
+            let delta = match dir { 2 => offset, 3 => -offset, _ => 0 };
+            make_text_position((idx + delta).max(0)) as *mut AnyObject
+        }
+    }
+    pub extern "C" fn compare_positions(_: &AnyObject, _: Sel2, a: *mut AnyObject, b: *mut AnyObject) -> isize {
+        unsafe {
+            let ia = position_index(a as *mut Object);
+            let ib = position_index(b as *mut Object);
+            match ia.cmp(&ib) {
+                std::cmp::Ordering::Less => -1,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+            }
+        }
+    }
+    pub extern "C" fn offset_from_position(_: &AnyObject, _: Sel2, from: *mut AnyObject, to: *mut AnyObject) -> isize {
+        unsafe { position_index(to as *mut Object) - position_index(from as *mut Object) }
+    }
+
+    // UITextInput — geometry
+    pub extern "C" fn first_rect_for_range(this: &AnyObject, _: Sel2, range: *mut AnyObject) -> CG2Rect {
+        unsafe {
+            let zero = CG2Rect::new(CG2Point::new(0.0, 0.0), CG2Size::new(0.0, 0.0));
+            let Some(win) = ios_window_from_obj2(this) else { return zero };
+            let r = range_to_rust(range as *mut Object);
+            match with_input_handler(win, |h| h.bounds_for_range(r)).flatten() {
+                Some(b) => {
+                    let s = win.scale_factor.get() as f64;
+                    CG2Rect::new(
+                        CG2Point::new(f32::from(b.origin.x) as f64 / s, f32::from(b.origin.y) as f64 / s),
+                        CG2Size::new(f32::from(b.size.width) as f64 / s, f32::from(b.size.height) as f64 / s),
+                    )
+                }
+                None => zero,
+            }
+        }
+    }
+    pub extern "C" fn caret_rect_for_position(this: &AnyObject, _: Sel2, pos: *mut AnyObject) -> CG2Rect {
+        unsafe {
+            let zero = CG2Rect::new(CG2Point::new(0.0, 0.0), CG2Size::new(0.0, 0.0));
+            let Some(win) = ios_window_from_obj2(this) else { return zero };
+            let idx = position_index(pos as *mut Object) as usize;
+            match with_input_handler(win, |h| h.bounds_for_range(idx..idx)).flatten() {
+                Some(b) => {
+                    let s = win.scale_factor.get() as f64;
+                    CG2Rect::new(
+                        CG2Point::new(f32::from(b.origin.x) as f64 / s, f32::from(b.origin.y) as f64 / s),
+                        CG2Size::new(2.0, f32::from(b.size.height) as f64 / s),
+                    )
+                }
+                None => zero,
+            }
+        }
+    }
+    pub extern "C" fn closest_position_to_point(this: &AnyObject, _: Sel2, point: CG2Point) -> *mut AnyObject {
+        unsafe {
+            let Some(win) = ios_window_from_obj2(this) else {
+                return make_text_position(0) as *mut AnyObject;
+            };
+            let scale = win.scale_factor.get();
+            let gp = gpui::point(px(point.x as f32 * scale), px(point.y as f32 * scale));
+            let idx = with_input_handler(win, |h| h.character_index_for_point(gp)).flatten().unwrap_or(0);
+            make_text_position(idx as isize) as *mut AnyObject
+        }
+    }
+    pub extern "C" fn character_range_at_point(this: &AnyObject, _: Sel2, point: CG2Point) -> *mut AnyObject {
+        unsafe {
+            let Some(win) = ios_window_from_obj2(this) else { return ptr::null_mut() };
+            let scale = win.scale_factor.get();
+            let gp = gpui::point(px(point.x as f32 * scale), px(point.y as f32 * scale));
+            let idx = with_input_handler(win, |h| h.character_index_for_point(gp)).flatten().unwrap_or(0);
+            make_text_range(idx as isize, (idx + 1) as isize) as *mut AnyObject
+        }
+    }
+
+    // UITextInput — tokenizer & inputDelegate
+    pub extern "C" fn tokenizer(this: &AnyObject, _: Sel2) -> *mut AnyObject {
+        unsafe {
+            let cls = AnyClass::get(c"UITextInputStringTokenizer").unwrap();
+            let tok: *mut AnyObject = objc2::msg_send![cls, alloc];
+            objc2::msg_send![tok, initWithTextInput: this]
+        }
+    }
+    pub extern "C" fn get_input_delegate(this: &AnyObject, _: Sel2) -> *mut AnyObject {
+        unsafe { *ivar_ref::<*mut c_void>(this, "_inputDelegate") as *mut AnyObject }
+    }
+    pub extern "C" fn set_input_delegate(this: &AnyObject, _: Sel2, d: *mut AnyObject) {
+        unsafe { ivar_set(this, "_inputDelegate", d as *mut c_void); }
+    }
+
+    // Stubs
+    pub extern "C" fn selection_rects_for_range(_: &AnyObject, _: Sel2, _r: *mut AnyObject) -> *mut AnyObject {
+        unsafe {
+            let cls = AnyClass::get(c"NSArray").unwrap();
+            objc2::msg_send![cls, array]
+        }
+    }
+    pub extern "C" fn should_change_text(_: &AnyObject, _: Sel2, _r: *mut AnyObject, _t: *mut AnyObject) -> ObjcBool {
+        ObjcBool::YES
+    }
+}
+
+/// Register GPUITextInputView — UIView + UIKeyInput + UITextInput.
+///
+/// All Objective-C class building uses **objc2** (`ClassBuilder`).  Returns
+/// an `objc 0.2` `&'static Class` for compat with the rest of the file.
+fn register_text_input_view_class() -> &'static Class {
+    use objc2::runtime::{
+        AnyClass, AnyProtocol,
+        ClassBuilder as ObjcClassBuilder,
+    };
+    use text_input_methods as m;
+
+    TEXT_INPUT_VIEW_CLASS_REGISTERED.call_once(|| {
+        let superclass = AnyClass::get(c"UIView").unwrap();
+        let mut builder = ObjcClassBuilder::new(c"GPUITextInputView", superclass).unwrap();
+
+        if let Some(p) = AnyProtocol::get(c"UIKeyInput") { builder.add_protocol(p); }
+        if let Some(p) = AnyProtocol::get(c"UITextInput") { builder.add_protocol(p); }
+
+        builder.add_ivar::<*mut c_void>(c"gpui_window_ptr");
+        builder.add_ivar::<*mut c_void>(c"_inputDelegate");
+        builder.add_ivar::<isize>(c"_keyboardType");
+        builder.add_ivar::<isize>(c"_autocorrectionType");
+        builder.add_ivar::<isize>(c"_autocapitalizationType");
+
+        unsafe {
+            // UIKeyInput
+            builder.add_method(objc2::sel!(hasText), m::has_text as extern "C" fn(_, _) -> _);
+            builder.add_method(objc2::sel!(insertText:), m::insert_text as extern "C" fn(_, _, _));
+            builder.add_method(objc2::sel!(deleteBackward), m::delete_backward as extern "C" fn(_, _));
+            builder.add_method(objc2::sel!(canBecomeFirstResponder), m::can_become_first_responder as extern "C" fn(_, _) -> _);
+
+            // UITextInputTraits
+            builder.add_method(objc2::sel!(keyboardType), m::get_keyboard_type as extern "C" fn(_, _) -> _);
+            builder.add_method(objc2::sel!(setKeyboardType:), m::set_keyboard_type as extern "C" fn(_, _, _));
+            builder.add_method(objc2::sel!(autocorrectionType), m::get_autocorrection_type as extern "C" fn(_, _) -> _);
+            builder.add_method(objc2::sel!(setAutocorrectionType:), m::set_autocorrection_type as extern "C" fn(_, _, _));
+            builder.add_method(objc2::sel!(autocapitalizationType), m::get_autocapitalization_type as extern "C" fn(_, _) -> _);
+            builder.add_method(objc2::sel!(setAutocapitalizationType:), m::set_autocapitalization_type as extern "C" fn(_, _, _));
+
+            // UITextInput — text manipulation
+            builder.add_method(objc2::sel!(selectedTextRange), m::get_selected_text_range as extern "C" fn(_, _) -> _);
+            builder.add_method(objc2::sel!(setSelectedTextRange:), m::set_selected_text_range as extern "C" fn(_, _, _));
+            builder.add_method(objc2::sel!(markedTextRange), m::get_marked_text_range as extern "C" fn(_, _) -> _);
+            builder.add_method(objc2::sel!(markedTextStyle), m::get_marked_text_style as extern "C" fn(_, _) -> _);
+            builder.add_method(objc2::sel!(setMarkedTextStyle:), m::set_marked_text_style as extern "C" fn(_, _, _));
+            builder.add_method(objc2::sel!(setMarkedText:selectedRange:), m::set_marked_text as extern "C" fn(_, _, _, _));
+            builder.add_method(objc2::sel!(unmarkText), m::unmark_text_method as extern "C" fn(_, _));
+            builder.add_method(objc2::sel!(textInRange:), m::text_in_range as extern "C" fn(_, _, _) -> _);
+            builder.add_method(objc2::sel!(replaceRange:withText:), m::replace_range as extern "C" fn(_, _, _, _));
+
+            // UITextInput — position/range arithmetic
+            builder.add_method(objc2::sel!(beginningOfDocument), m::beginning_of_document as extern "C" fn(_, _) -> _);
+            builder.add_method(objc2::sel!(endOfDocument), m::end_of_document as extern "C" fn(_, _) -> _);
+            builder.add_method(objc2::sel!(textRangeFromPosition:toPosition:), m::text_range_from_positions as extern "C" fn(_, _, _, _) -> _);
+            builder.add_method(objc2::sel!(positionFromPosition:offset:), m::position_from_offset as extern "C" fn(_, _, _, _) -> _);
+            builder.add_method(objc2::sel!(positionFromPosition:inDirection:offset:), m::position_from_direction as extern "C" fn(_, _, _, _, _) -> _);
+            builder.add_method(objc2::sel!(comparePosition:toPosition:), m::compare_positions as extern "C" fn(_, _, _, _) -> _);
+            builder.add_method(objc2::sel!(offsetFromPosition:toPosition:), m::offset_from_position as extern "C" fn(_, _, _, _) -> _);
+
+            // UITextInput — geometry
+            builder.add_method(objc2::sel!(firstRectForRange:), m::first_rect_for_range as extern "C" fn(_, _, _) -> _);
+            builder.add_method(objc2::sel!(caretRectForPosition:), m::caret_rect_for_position as extern "C" fn(_, _, _) -> _);
+            builder.add_method(objc2::sel!(closestPositionToPoint:), m::closest_position_to_point as extern "C" fn(_, _, _) -> _);
+            builder.add_method(objc2::sel!(characterRangeAtPoint:), m::character_range_at_point as extern "C" fn(_, _, _) -> _);
+
+            // UITextInput — tokenizer & inputDelegate
+            builder.add_method(objc2::sel!(tokenizer), m::tokenizer as extern "C" fn(_, _) -> _);
+            builder.add_method(objc2::sel!(inputDelegate), m::get_input_delegate as extern "C" fn(_, _) -> _);
+            builder.add_method(objc2::sel!(setInputDelegate:), m::set_input_delegate as extern "C" fn(_, _, _));
+
+            // Stubs
+            builder.add_method(objc2::sel!(selectionRectsForRange:), m::selection_rects_for_range as extern "C" fn(_, _, _) -> _);
+            builder.add_method(objc2::sel!(shouldChangeTextInRange:replacementText:), m::should_change_text as extern "C" fn(_, _, _, _) -> _);
+        }
+
+        let _ = builder.register();
     });
 
     class!(GPUITextInputView)
+}
+
+// ── objc2 ivar helpers ───────────────────────────────────────────────────────
+//
+// objc2's AnyObject doesn't expose get_ivar/set_ivar directly.  We cast to
+// `objc 0.2`'s Object (ABI-compatible) to reuse its ivar accessors.
+
+unsafe fn ivar_ref<'a, T: objc::Encode>(
+    obj: &'a objc2::runtime::AnyObject,
+    name: &str,
+) -> &'a T {
+    let obj_ptr = obj as *const objc2::runtime::AnyObject as *const Object;
+    (*obj_ptr).get_ivar::<T>(name)
+}
+
+unsafe fn ivar_set<T: objc::Encode>(
+    obj: &objc2::runtime::AnyObject,
+    name: &str,
+    val: T,
+) {
+    let obj_ptr = obj as *const objc2::runtime::AnyObject as *mut Object;
+    (*obj_ptr).set_ivar::<T>(name, val);
+}
+
+/// Get IosWindow from an objc2 AnyObject (GPUITextInputView).
+unsafe fn ios_window_from_obj2(this: &objc2::runtime::AnyObject) -> Option<&IosWindow> {
+    let ptr: &*mut c_void = ivar_ref(this, GPUI_WINDOW_IVAR);
+    if ptr.is_null() {
+        None
+    } else {
+        Some(&*(*ptr as *const IosWindow))
+    }
+}
+
+/// Convert an NSString (raw objc pointer) to a Rust String.
+unsafe fn nsstring_to_rust(nsstr: *mut Object) -> String {
+    if nsstr.is_null() {
+        return String::new();
+    }
+    let utf8: *const i8 = msg_send![nsstr, UTF8String];
+    if utf8.is_null() {
+        return String::new();
+    }
+    std::ffi::CStr::from_ptr(utf8)
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Create a new NSString from a Rust &str (autoreleased).
+unsafe fn rust_to_nsstring(s: &str) -> *mut Object {
+    let cstr = std::ffi::CString::new(s).unwrap_or_default();
+    let nsstr: *mut Object =
+        msg_send![class!(NSString), stringWithUTF8String: cstr.as_ptr()];
+    nsstr
 }
 
 /// Handle touch events from the GPUIMetalView
@@ -1152,6 +1529,26 @@ impl IosWindow {
                 .into_owned();
 
             log::info!("GPUI iOS: Text input: {:?}", text_str);
+
+            // Newline from the Return key — dispatch as an Enter key event
+            // instead of text input. GPUI's text system panics on newlines
+            // passed through replace_text_in_range / the layout engine.
+            if text_str == "\n" {
+                let keystroke = gpui::Keystroke {
+                    modifiers: Modifiers::default(),
+                    key: "enter".to_string(),
+                    key_char: None,
+                };
+                let event = PlatformInput::KeyDown(gpui::KeyDownEvent {
+                    keystroke,
+                    is_held: false,
+                    prefer_character_input: false,
+                });
+                if let Some(callback) = self.input_callback.borrow_mut().as_mut() {
+                    callback(event);
+                }
+                return;
+            }
 
             // Try the global text input callback (for our TextInput components).
             // The text is captured in PENDING_TEXT regardless of whether we also
