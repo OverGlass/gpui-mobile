@@ -613,12 +613,30 @@ impl IosWindow {
                 preferred_present_mode: None,
             };
 
+            // Provide a UIKit display handle so wgpu can create a Metal surface.
+            // Without this, `create_surface_unsafe` fails with "No DisplayHandle".
+            #[derive(Debug)]
+            struct UiKitDisplay;
+            impl raw_window_handle::HasDisplayHandle for UiKitDisplay {
+                fn display_handle(
+                    &self,
+                ) -> Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError>
+                {
+                    Ok(unsafe {
+                        raw_window_handle::DisplayHandle::borrow_raw(
+                            raw_window_handle::RawDisplayHandle::UiKit(
+                                raw_window_handle::UiKitDisplayHandle::new(),
+                            ),
+                        )
+                    })
+                }
+            }
             let metal_instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
                 backends: wgpu::Backends::METAL,
                 flags: wgpu::InstanceFlags::default(),
                 backend_options: wgpu::BackendOptions::default(),
                 memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
-                display: None,
+                display: Some(Box::new(UiKitDisplay)),
             });
 
             let raw_window = RawIosWindow {
