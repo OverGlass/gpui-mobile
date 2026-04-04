@@ -193,9 +193,32 @@ fn register_metal_view_class() -> &'static Class {
         // keyboard when tapping outside an input field.  Uses endEditing:YES
         // which respects the responder chain — doesn't interfere with text
         // selection or the edit menu.
+        //
+        // Also dispatches a synthetic Escape key through GPUI's input callback
+        // so the focused element blurs (GPUI's focus system is independent of
+        // UIKit's first-responder chain).
         extern "C" fn handle_tap_to_dismiss(this: &Object, _sel: Sel, _gesture: *mut Object) {
             unsafe {
                 let _: () = msg_send![this, endEditing: YES];
+
+                let window_ptr: *mut std::ffi::c_void = *this.get_ivar(GPUI_WINDOW_IVAR);
+                if !window_ptr.is_null() {
+                    let window = &*(window_ptr as *const IosWindow);
+                    // Send Escape to GPUI so the focused input blurs
+                    let keystroke = gpui::Keystroke {
+                        modifiers: Modifiers::default(),
+                        key: "escape".to_string(),
+                        key_char: None,
+                    };
+                    let event = PlatformInput::KeyDown(gpui::KeyDownEvent {
+                        keystroke,
+                        is_held: false,
+                        prefer_character_input: false,
+                    });
+                    if let Some(callback) = window.input_callback.borrow_mut().as_mut() {
+                        callback(event);
+                    }
+                }
             }
         }
 
