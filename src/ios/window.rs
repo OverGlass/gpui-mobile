@@ -958,19 +958,17 @@ impl IosWindow {
             let _: () = msg_send![view, setUserInteractionEnabled: YES];
             let _: () = msg_send![view, setMultipleTouchEnabled: YES];
 
-            // Tap-to-dismiss: add a UITapGestureRecognizer that calls
-            // endEditing:YES when the user taps the background.  This
-            // dismisses the keyboard without interfering with text selection,
-            // long-press, or the copy/paste edit menu.
-            let tap_recognizer: *mut Object = msg_send![class!(UITapGestureRecognizer), alloc];
-            let tap_recognizer: *mut Object = msg_send![
-                tap_recognizer,
-                initWithTarget: view
-                action: sel!(handleTapToDismiss:)
-            ];
-            // Don't cancel touches — let them propagate to GPUI normally
-            let _: () = msg_send![tap_recognizer, setCancelsTouchesInView: objc::runtime::NO];
-            let _: () = msg_send![view, addGestureRecognizer: tap_recognizer];
+            // TODO: tap-to-dismiss temporarily disabled while testing UITextInput
+            // copy/paste. Re-enable once confirmed working.
+            //
+            // let tap_recognizer: *mut Object = msg_send![class!(UITapGestureRecognizer), alloc];
+            // let tap_recognizer: *mut Object = msg_send![
+            //     tap_recognizer,
+            //     initWithTarget: view
+            //     action: sel!(handleTapToDismiss:)
+            // ];
+            // let _: () = msg_send![tap_recognizer, setCancelsTouchesInView: objc::runtime::NO];
+            // let _: () = msg_send![view, addGestureRecognizer: tap_recognizer];
 
             // Set the view as the view controller's view
             let _: () = msg_send![view_controller, setView: view];
@@ -1564,6 +1562,40 @@ impl IosWindow {
         }
     }
 
+    /// Resize the `GPUITextInputView` to overlay the focused input field so
+    /// iOS can route long-press and selection gestures to it.  When `bounds`
+    /// is `None` (no input focused), shrinks back to 1x1.
+    fn update_text_input_frame(&self, bounds: Option<Bounds<Pixels>>) {
+        unsafe {
+            let scale = self.scale_factor.get();
+            let frame = match bounds {
+                Some(b) => {
+                    // Convert GPUI pixels → UIKit points and add generous
+                    // padding so selection handles have room.
+                    let padding = 8.0_f64;
+                    core_graphics::geometry::CGRect {
+                        origin: core_graphics::geometry::CGPoint {
+                            x: f32::from(b.origin.x) as f64 / scale as f64 - padding,
+                            y: f32::from(b.origin.y) as f64 / scale as f64 - padding,
+                        },
+                        size: core_graphics::geometry::CGSize {
+                            width: f32::from(b.size.width) as f64 / scale as f64 + padding * 2.0,
+                            height: f32::from(b.size.height) as f64 / scale as f64 + padding * 2.0,
+                        },
+                    }
+                }
+                None => core_graphics::geometry::CGRect {
+                    origin: core_graphics::geometry::CGPoint { x: 0.0, y: 0.0 },
+                    size: core_graphics::geometry::CGSize {
+                        width: 1.0,
+                        height: 1.0,
+                    },
+                },
+            };
+            let _: () = msg_send![self.text_input_view, setFrame: frame];
+        }
+    }
+
     /// Handle text input from the software keyboard
     pub fn handle_text_input(&self, text: *mut Object) {
         if text.is_null() {
@@ -1875,12 +1907,21 @@ impl PlatformWindow for IosWindow {
         Capslock { on: false }
     }
 
-    fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
+    fn set_input_handler(&mut self, mut input_handler: PlatformInputHandler) {
+        // Query the input field bounds so we can resize the hidden
+        // GPUITextInputView to overlay it.  This lets iOS route
+        // long-press / selection gestures to the UITextInput view.
+        let bounds = input_handler.bounds_for_range(0..0);
         *self.input_handler.borrow_mut() = Some(input_handler);
+        self.update_text_input_frame(bounds);
     }
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
-        self.input_handler.borrow_mut().take()
+        let handler = self.input_handler.borrow_mut().take();
+        // Shrink the text input overlay back to 1x1 so it doesn't
+        // intercept touches when no input is focused.
+        self.update_text_input_frame(None);
+        handler
     }
 
     fn prompt(
