@@ -475,6 +475,21 @@ pub extern "C" fn gpui_ios_run_demo() {
 /// GPUI run loop.  The actual UI is determined by a callback previously
 /// registered via [`set_app_callback`].  If no callback was registered a
 /// default empty window is opened so the app doesn't crash.
+///
+/// ## iOS lifetime fix
+///
+/// On iOS, `Application::run()` returns immediately (unlike macOS where it
+/// blocks in the event loop).  GPUI's `run(self, cb)` clones its internal
+/// `Rc<AppCell>` into the finish-launching closure.  When that closure is
+/// consumed (FnOnce), and `self` has also been dropped, the refcount hits
+/// zero and the `AppCell` is freed.  Any `Weak<AppCell>` held by window
+/// callbacks then dangle → `EXC_BAD_ACCESS`.
+///
+/// The fix: before `Application::run()` consumes the Application, we read
+/// the internal `Rc<AppCell>` via unsafe transmute (Application is a newtype
+/// over `Rc<AppCell>`), clone it, and leak the clone.  This permanently
+/// increments the strong count by 1, preventing the AppCell from ever being
+/// freed.
 pub fn run_app() {
     log::info!("GPUI iOS: Starting application");
 
@@ -488,7 +503,26 @@ pub fn run_app() {
     }
 
     let platform = Rc::new(super::IosPlatform::new());
-    Application::with_platform(platform).run(|cx: &mut App| {
+    let app = Application::with_platform(platform);
+
+    // ── Keep the Rc<AppCell> alive forever ───────────────────────────────
+    //
+    // `Application` is a newtype: `Application(Rc<RefCell<AppContext>>)`.
+    // We bitwise-read the inner Rc, clone it (incrementing the strong
+    // count), and forget both the clone and the bitwise copy.  This adds
+    // +1 to the strong count that is never decremented.
+    unsafe {
+        type AppCell = std::cell::RefCell<App>;
+        let rc_copy: Rc<AppCell> = std::ptr::read(
+            &app as *const Application as *const Rc<AppCell>,
+        );
+        let keep_alive = rc_copy.clone(); // refcount += 1
+        std::mem::forget(rc_copy);        // don't decrement the bitwise copy
+        std::mem::forget(keep_alive);     // don't decrement the leaked clone
+        log::info!("GPUI iOS: Leaked Rc<AppCell> to keep GPUI context alive");
+    }
+
+    app.run(|cx: &mut App| {
         if let Some(cb) = take_app_callback() {
             log::info!("GPUI iOS: Invoking user-provided app callback");
             cb(cx);
@@ -506,9 +540,10 @@ pub fn run_app() {
         }
     });
 
-    // On iOS, Application::run() stores the callback and returns immediately.
-    // The finish-launching callback is forwarded to set_finish_launching_callback
-    // and invoked here synchronously (in a real app the app delegate does this).
+    // Invoke the finish-launching callback stored by IosPlatform::run().
+    // This is the GPUI-wrapped closure that provides &mut App to the user
+    // callback above.  Thanks to the leaked Rc, the AppCell survives even
+    // after this FnOnce is consumed and its captured Rc clone is dropped.
     if let Some(state) = IOS_APP_STATE.get() {
         let callback = unsafe { (*state.finish_launching.get()).take() };
         if let Some(callback) = callback {

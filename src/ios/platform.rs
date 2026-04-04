@@ -88,26 +88,8 @@ impl Platform for IosPlatform {
     }
 
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
-        // Store the callback for later invocation via FFI.
-        // The callback will be invoked when gpui_ios_did_finish_launching() is called
-        // from the iOS app delegate's applicationDidFinishLaunchingWithOptions:.
-        self.0.lock().finish_launching = Some(on_finish_launching);
-
-        // On iOS, the app lifecycle is managed by UIApplicationMain which must be
-        // called from main() before any Rust code runs. The Application::run() method
-        // is called during app initialization, before UIApplicationMain starts its
-        // event loop.
-        //
-        // The finish_launching callback is stored and will be invoked when the iOS
-        // app delegate calls gpui_ios_did_finish_launching() via FFI.
-        //
-        // Unlike macOS where we call NSApplication.run() here, on iOS we don't need
-        // to start the run loop - UIApplicationMain handles that.
-        //
-        // The callback is forwarded to the FFI layer so it can be invoked from Obj-C.
-        if let Some(callback) = self.0.lock().finish_launching.take() {
-            super::ffi::set_finish_launching_callback(callback);
-        }
+        // Forward to FFI state for invocation by run_app().
+        super::ffi::set_finish_launching_callback(on_finish_launching);
 
         log::info!("GPUI iOS: Platform::run() completed, waiting for app delegate callback");
     }
