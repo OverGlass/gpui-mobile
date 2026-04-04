@@ -679,6 +679,103 @@ mod text_input_methods {
     pub extern "C" fn should_change_text(_: &AnyObject, _: Sel2, _r: *mut AnyObject, _t: *mut AnyObject) -> ObjcBool {
         ObjcBool::YES
     }
+
+    // ── UIResponder actions for copy/paste ────────────────────────────
+
+    /// Tell iOS which edit-menu actions we support.  iOS calls this for
+    /// each standard action (copy:, paste:, selectAll:, cut:, etc.) to
+    /// decide whether to show the corresponding button.
+    pub extern "C" fn can_perform_action(
+        this: &AnyObject,
+        _: Sel2,
+        action: objc2::runtime::Sel,
+        _sender: *mut AnyObject,
+    ) -> ObjcBool {
+        let name = action.name().to_str().unwrap_or("");
+        // Support paste always (clipboard may have content), copy/selectAll
+        // only when there's a handler with text.
+        if name == "paste:" {
+            return ObjcBool::YES;
+        }
+        if name == "copy:" || name == "cut:" || name == "selectAll:" {
+            unsafe {
+                let Some(win) = ios_window_from_obj2(this) else { return ObjcBool::NO };
+                let has_text = with_input_handler(win, |h| {
+                    h.selected_text_range(false).is_some()
+                }).unwrap_or(false);
+                return ObjcBool::new(has_text);
+            }
+        }
+        ObjcBool::NO
+    }
+
+    /// paste: — read UIPasteboard.generalPasteboard.string and insert it
+    /// through the input handler.
+    pub extern "C" fn paste_action(this: &AnyObject, _: Sel2, _sender: *mut AnyObject) {
+        unsafe {
+            let Some(win) = ios_window_from_obj2(this) else { return };
+            let pb: *mut AnyObject = objc2::msg_send![
+                AnyClass::get(c"UIPasteboard").unwrap(),
+                generalPasteboard
+            ];
+            let ns_string: *mut AnyObject = objc2::msg_send![pb, string];
+            if ns_string.is_null() { return; }
+            let text = nsstring_to_rust(ns_string as *mut Object);
+            if text.is_empty() { return; }
+            with_input_handler(win, |h| {
+                h.replace_text_in_range(None, &text);
+            });
+        }
+    }
+
+    /// copy: — read selected text from the handler and write it to
+    /// UIPasteboard.
+    pub extern "C" fn copy_action(this: &AnyObject, _: Sel2, _sender: *mut AnyObject) {
+        unsafe {
+            let Some(win) = ios_window_from_obj2(this) else { return };
+            let text = with_input_handler(win, |h| {
+                let sel = h.selected_text_range(false)?;
+                if sel.range.is_empty() { return None; }
+                h.text_for_range(sel.range, &mut None)
+            }).flatten();
+            let Some(text) = text else { return };
+            let pb: *mut AnyObject = objc2::msg_send![
+                AnyClass::get(c"UIPasteboard").unwrap(),
+                generalPasteboard
+            ];
+            let ns = rust_to_nsstring(&text) as *mut AnyObject;
+            let _: () = objc2::msg_send![pb, setString: ns];
+        }
+    }
+
+    /// cut: — copy then delete selected text.
+    pub extern "C" fn cut_action(this: &AnyObject, sel_: Sel2, sender: *mut AnyObject) {
+        copy_action(this, sel_, sender);
+        unsafe {
+            let Some(win) = ios_window_from_obj2(this) else { return };
+            with_input_handler(win, |h| {
+                let Some(sel) = h.selected_text_range(false) else { return };
+                if sel.range.is_empty() { return; }
+                h.replace_text_in_range(Some(sel.range), "");
+            });
+        }
+    }
+
+    /// selectAll: — select all text in the field.
+    pub extern "C" fn select_all_action(this: &AnyObject, _: Sel2, _sender: *mut AnyObject) {
+        unsafe {
+            let Some(win) = ios_window_from_obj2(this) else { return };
+            with_input_handler(win, |h| {
+                let len = h.text_for_range(0..usize::MAX, &mut None)
+                    .map(|s| s.encode_utf16().count())
+                    .unwrap_or(0);
+                if len > 0 {
+                    h.replace_and_mark_text_in_range(Some(0..len), "", None);
+                    h.unmark_text();
+                }
+            });
+        }
+    }
 }
 
 /// Register GPUITextInputView — UIView + UIKeyInput + UITextInput.
@@ -754,6 +851,13 @@ fn register_text_input_view_class() -> &'static Class {
             // Stubs
             builder.add_method(objc2::sel!(selectionRectsForRange:), m::selection_rects_for_range as extern "C" fn(_, _, _) -> _);
             builder.add_method(objc2::sel!(shouldChangeTextInRange:replacementText:), m::should_change_text as extern "C" fn(_, _, _, _) -> _);
+
+            // UIResponder actions — copy/paste/cut/selectAll
+            builder.add_method(objc2::sel!(canPerformAction:withSender:), m::can_perform_action as extern "C" fn(_, _, _, _) -> _);
+            builder.add_method(objc2::sel!(paste:), m::paste_action as extern "C" fn(_, _, _));
+            builder.add_method(objc2::sel!(copy:), m::copy_action as extern "C" fn(_, _, _));
+            builder.add_method(objc2::sel!(cut:), m::cut_action as extern "C" fn(_, _, _));
+            builder.add_method(objc2::sel!(selectAll:), m::select_all_action as extern "C" fn(_, _, _));
         }
 
         let _ = builder.register();
