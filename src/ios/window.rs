@@ -997,16 +997,6 @@ impl IosWindow {
             let _: () = msg_send![text_input_view, setUserInteractionEnabled: YES];
             let _: () = msg_send![view, addSubview: text_input_view];
 
-            // Add UITextInteraction so iOS installs the gesture recognizers
-            // for long-press text selection and the edit menu.
-            // UITextInteractionMode: 0 = nonEditable, 1 = editable
-            let interaction: *mut Object = msg_send![
-                class!(UITextInteraction),
-                textInteractionForMode: 1_isize
-            ];
-            let _: () = msg_send![interaction, setTextInput: text_input_view];
-            let _: () = msg_send![text_input_view, addInteraction: interaction];
-
             // --- Initialise the wgpu renderer (Metal backend) ---------------
             let pixel_w = (screen_bounds_cg.size.width * scale) as i32;
             let pixel_h = (screen_bounds_cg.size.height * scale) as i32;
@@ -1572,40 +1562,6 @@ impl IosWindow {
         }
     }
 
-    /// Resize the `GPUITextInputView` to overlay the focused input field so
-    /// iOS can route long-press and selection gestures to it.  When `bounds`
-    /// is `None` (no input focused), shrinks back to 1x1.
-    fn update_text_input_frame(&self, bounds: Option<Bounds<Pixels>>) {
-        unsafe {
-            let scale = self.scale_factor.get();
-            let frame = match bounds {
-                Some(b) => {
-                    // Convert GPUI pixels → UIKit points and add generous
-                    // padding so selection handles have room.
-                    let padding = 8.0_f64;
-                    core_graphics::geometry::CGRect {
-                        origin: core_graphics::geometry::CGPoint {
-                            x: f32::from(b.origin.x) as f64 / scale as f64 - padding,
-                            y: f32::from(b.origin.y) as f64 / scale as f64 - padding,
-                        },
-                        size: core_graphics::geometry::CGSize {
-                            width: f32::from(b.size.width) as f64 / scale as f64 + padding * 2.0,
-                            height: f32::from(b.size.height) as f64 / scale as f64 + padding * 2.0,
-                        },
-                    }
-                }
-                None => core_graphics::geometry::CGRect {
-                    origin: core_graphics::geometry::CGPoint { x: 0.0, y: 0.0 },
-                    size: core_graphics::geometry::CGSize {
-                        width: 1.0,
-                        height: 1.0,
-                    },
-                },
-            };
-            let _: () = msg_send![self.text_input_view, setFrame: frame];
-        }
-    }
-
     /// Handle text input from the software keyboard
     pub fn handle_text_input(&self, text: *mut Object) {
         if text.is_null() {
@@ -1917,21 +1873,12 @@ impl PlatformWindow for IosWindow {
         Capslock { on: false }
     }
 
-    fn set_input_handler(&mut self, mut input_handler: PlatformInputHandler) {
-        // Query the input field bounds so we can resize the hidden
-        // GPUITextInputView to overlay it.  This lets iOS route
-        // long-press / selection gestures to the UITextInput view.
-        let bounds = input_handler.bounds_for_range(0..0);
+    fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
         *self.input_handler.borrow_mut() = Some(input_handler);
-        self.update_text_input_frame(bounds);
     }
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
-        let handler = self.input_handler.borrow_mut().take();
-        // Shrink the text input overlay back to 1x1 so it doesn't
-        // intercept touches when no input is focused.
-        self.update_text_input_frame(None);
-        handler
+        self.input_handler.borrow_mut().take()
     }
 
     fn prompt(
