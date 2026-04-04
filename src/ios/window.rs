@@ -189,6 +189,16 @@ fn register_metal_view_class() -> &'static Class {
             class!(CAMetalLayer) as *const Class
         }
 
+        // Tap-to-dismiss: called by a UITapGestureRecognizer to hide the
+        // keyboard when tapping outside an input field.  Uses endEditing:YES
+        // which respects the responder chain — doesn't interfere with text
+        // selection or the edit menu.
+        extern "C" fn handle_tap_to_dismiss(this: &Object, _sel: Sel, _gesture: *mut Object) {
+            unsafe {
+                let _: () = msg_send![this, endEditing: YES];
+            }
+        }
+
         // Touch handling methods
         extern "C" fn touches_began(
             this: &mut Object,
@@ -231,6 +241,12 @@ fn register_metal_view_class() -> &'static Class {
             decl.add_class_method(
                 sel!(layerClass),
                 layer_class as extern "C" fn(&Class, Sel) -> *const Class,
+            );
+
+            // Tap-to-dismiss keyboard
+            decl.add_method(
+                sel!(handleTapToDismiss:),
+                handle_tap_to_dismiss as extern "C" fn(&Object, Sel, *mut Object),
             );
 
             // Add touch handling instance methods
@@ -918,6 +934,20 @@ impl IosWindow {
             // Enable user interaction on the Metal view for touch handling
             let _: () = msg_send![view, setUserInteractionEnabled: YES];
             let _: () = msg_send![view, setMultipleTouchEnabled: YES];
+
+            // Tap-to-dismiss: add a UITapGestureRecognizer that calls
+            // endEditing:YES when the user taps the background.  This
+            // dismisses the keyboard without interfering with text selection,
+            // long-press, or the copy/paste edit menu.
+            let tap_recognizer: *mut Object = msg_send![class!(UITapGestureRecognizer), alloc];
+            let tap_recognizer: *mut Object = msg_send![
+                tap_recognizer,
+                initWithTarget: view
+                action: sel!(handleTapToDismiss:)
+            ];
+            // Don't cancel touches — let them propagate to GPUI normally
+            let _: () = msg_send![tap_recognizer, setCancelsTouchesInView: objc::runtime::NO];
+            let _: () = msg_send![view, addGestureRecognizer: tap_recognizer];
 
             // Set the view as the view controller's view
             let _: () = msg_send![view_controller, setView: view];
