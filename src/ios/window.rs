@@ -997,6 +997,16 @@ impl IosWindow {
             let _: () = msg_send![text_input_view, setUserInteractionEnabled: YES];
             let _: () = msg_send![view, addSubview: text_input_view];
 
+            // Add UITextInteraction so iOS installs the gesture recognizers
+            // for long-press text selection and the edit menu.
+            // UITextInteractionMode: 0 = nonEditable, 1 = editable
+            let interaction: *mut Object = msg_send![
+                class!(UITextInteraction),
+                textInteractionForMode: 1_isize
+            ];
+            let _: () = msg_send![interaction, setTextInput: text_input_view];
+            let _: () = msg_send![text_input_view, addInteraction: interaction];
+
             // --- Initialise the wgpu renderer (Metal backend) ---------------
             let pixel_w = (screen_bounds_cg.size.width * scale) as i32;
             let pixel_h = (screen_bounds_cg.size.height * scale) as i32;
