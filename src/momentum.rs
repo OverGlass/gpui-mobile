@@ -45,7 +45,9 @@ use std::time::Instant;
 /// stopping — matching the native feel users expect.
 ///
 /// At 60fps (dt=16.6ms): decay = 0.998^16.6 = 0.967 → 3.3% loss/frame.
-/// A 2000px/s fling runs for ~130 frames (~2.2 seconds).
+/// At 120fps (dt=8.3ms): decay = 0.998^8.3 = 0.983 → 1.7% loss/frame.
+/// Physics are frame-rate independent (real dt), so behavior is identical at any refresh rate.
+/// A 2000px/s fling runs for ~2.2 seconds regardless of frame rate.
 const DECELERATION_RATE: f32 = 0.998;
 
 /// Below this velocity (px/s) we consider the fling finished.
