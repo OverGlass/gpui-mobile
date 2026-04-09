@@ -62,7 +62,7 @@ futures      = "0.3"
 raw-window-handle = "0.6"
 
 # ── GPUI core crate (provides Platform trait, event types, geometry, etc.) ───
-gpui = { git = "https://github.com/OverGlass/zed", tag = "jf-gpui-v0.2.2-2", package = "gpui", default-features = false }
+gpui = { git = "https://github.com/OverGlass/zed", tag = "jf-gpui-v0.2.2-3", package = "gpui", default-features = false }
 
 # ── iOS ──────────────────────────────────────────────────────────────────────
 
@@ -83,7 +83,7 @@ uuid                = { version = "1", features = ["v4", "v5"] }
 block               = "0.1"
 
 # wgpu renderer (Metal backend on iOS/Android)
-gpui_wgpu = { git = "https://github.com/OverGlass/zed", tag = "jf-gpui-v0.2.2-2", package = "gpui_wgpu", features = ["font-kit"] }
+gpui_wgpu = { git = "https://github.com/OverGlass/zed", tag = "jf-gpui-v0.2.2-3", package = "gpui_wgpu", features = ["font-kit"] }
 wgpu = { git = "https://github.com/OverGlass/wgpu.git", tag = "jf-v29-1" }
 
 # Text / font stack
@@ -109,7 +109,7 @@ android-activity = { version = "0.6", features = ["native-activity"] }
 android_logger = "0.15"
 
 # wgpu renderer (Vulkan backend on Android)
-gpui_wgpu = { git = "https://github.com/OverGlass/zed", tag = "jf-gpui-v0.2.2-2", package = "gpui_wgpu", features = ["font-kit"] }
+gpui_wgpu = { git = "https://github.com/OverGlass/zed", tag = "jf-gpui-v0.2.2-3", package = "gpui_wgpu", features = ["font-kit"] }
 
 # rustc-hash is required by the PlatformKeyboardMapper trait signature
 rustc-hash = "2"
