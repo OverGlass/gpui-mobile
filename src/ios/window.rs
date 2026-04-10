@@ -968,7 +968,7 @@ pub(crate) struct IosWindow {
     /// The UIViewController
     view_controller: *mut Object,
     /// The Metal-backed UIView
-    view: *mut Object,
+    pub(super) view: *mut Object,
     /// The hidden text input view for keyboard input
     text_input_view: *mut Object,
     /// Current bounds in pixels
@@ -1074,14 +1074,52 @@ impl IosWindow {
             // let _: () = msg_send![tap_recognizer, setCancelsTouchesInView: objc::runtime::NO];
             // let _: () = msg_send![view, addGestureRecognizer: tap_recognizer];
 
-            // Set the view as the view controller's view
-            let _: () = msg_send![view_controller, setView: view];
+            // Create a plain UIView container (JFRootContainer) that will
+            // be the view controller's view. The GPUIMetalView is added as
+            // a child. This passthrough lets us transform the Metal view
+            // for iOS-native push/pop transitions while keeping any native
+            // UIKit overlays (search bar, blur, etc.) anchored in place —
+            // they attach to the container (sibling of the Metal view)
+            // rather than to the Metal view itself.
+            let container_class = class!(UIView);
+            let container: *mut Object = msg_send![container_class, alloc];
+            let container: *mut Object = msg_send![container, initWithFrame: screen_bounds_cg];
+
+            // BG_BASE (34, 37, 43) — matches jf-ui-kit theme. Prevents a
+            // window-behind flash when the Metal view is transformed off
+            // screen during a transition.
+            let bg_color: *mut Object = msg_send![
+                class!(UIColor),
+                colorWithRed: (34.0_f64 / 255.0)
+                       green: (37.0_f64 / 255.0)
+                        blue: (43.0_f64 / 255.0)
+                       alpha: 1.0_f64
+            ];
+            let _: () = msg_send![container, setBackgroundColor: bg_color];
+            // UIViewAutoresizingFlexibleWidth | FlexibleHeight (must be set
+            // explicitly since UIViewController only auto-applies this on
+            // VC-created views, not views assigned via setView:).
+            let _: () = msg_send![container, setAutoresizingMask: 18_usize];
+            let _: () = msg_send![container, setClipsToBounds: YES];
+
+            // Set the container as the view controller's view BEFORE
+            // creating/attaching the Metal view so layout is well-defined.
+            let _: () = msg_send![view_controller, setView: container];
+
+            // Add the Metal view as a child of the container. It keeps its
+            // FlexibleWidth|FlexibleHeight autoresizing so it fills the
+            // container through rotations.
+            let _: () = msg_send![container, addSubview: view];
 
             // Set the root view controller
             let _: () = msg_send![window, setRootViewController: view_controller];
 
             // Make the window visible
             let _: () = msg_send![window, makeKeyAndVisible];
+
+            // Force layout so the Metal view's autoresized frame is
+            // resolved synchronously before IosWindow::new returns.
+            let _: () = msg_send![window, layoutIfNeeded];
 
             // Create a hidden text input view for keyboard handling.
             // Uses our custom GPUITextInputView which implements UIKeyInput
@@ -1838,6 +1876,11 @@ impl IosWindow {
     /// reconfigures the Metal layer + wgpu surface, and fires the resize callback.
     pub fn handle_layout_change(&self) {
         unsafe {
+            // Safety belt: ensure the Metal view's autoresized frame is
+            // resolved before we read bounds. In practice UIKit runs
+            // autoresize synchronously during the superview's layout pass,
+            // but this guarantees it on unusual call paths.
+            let _: () = msg_send![self.view, layoutIfNeeded];
             let view_bounds: core_graphics::geometry::CGRect = msg_send![self.view, bounds];
             let screen: *mut Object = msg_send![class!(UIScreen), mainScreen];
             let scale: core_graphics::base::CGFloat = msg_send![screen, scale];

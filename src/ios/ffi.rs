@@ -276,6 +276,22 @@ pub extern "C" fn gpui_ios_handle_touch(
     );
 }
 
+/// Returns the underlying GPUIMetalView (`UIView *`) for the given window.
+///
+/// Used by the native transition bridge to transform the Metal view for
+/// iOS-native push/pop animations. The returned pointer is an Objective-C
+/// UIView retained by its superview (the JFRootContainer) — callers must
+/// not release it.
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_ios_get_metal_view(window_ptr: *mut c_void) -> *mut c_void {
+    if window_ptr.is_null() {
+        return std::ptr::null_mut();
+    }
+    // Safety: window_ptr must be a valid pointer to an IosWindow.
+    let window = unsafe { &*(window_ptr as *const super::window::IosWindow) };
+    window.view as *mut c_void
+}
+
 /// Request a frame to be rendered.
 ///
 /// This should be called from CADisplayLink callback to trigger GPUI rendering.
